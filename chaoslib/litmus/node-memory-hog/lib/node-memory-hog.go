@@ -296,7 +296,8 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 		Spec: apiv1.PodSpec{
 			RestartPolicy:                 apiv1.RestartPolicyNever,
 			ImagePullSecrets:              chaosDetails.ImagePullSecrets,
-			NodeName:                      appNode,
+			Affinity:                      common.HelperNodeAffinity(appNode),
+			Tolerations:                   common.HelperTolerations(nil),
 			TerminationGracePeriodSeconds: &terminationGracePeriodSeconds,
 			Containers: []apiv1.Container{
 				{

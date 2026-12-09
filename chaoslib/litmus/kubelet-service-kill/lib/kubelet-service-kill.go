@@ -113,7 +113,7 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 		Spec: apiv1.PodSpec{
 			RestartPolicy:                 apiv1.RestartPolicyNever,
 			ImagePullSecrets:              chaosDetails.ImagePullSecrets,
-			NodeName:                      appNodeName,
+			Affinity:                      common.HelperNodeAffinity(appNodeName),
 			TerminationGracePeriodSeconds: &terminationGracePeriodSeconds,
 			Volumes: []apiv1.Volume{
 				{
@@ -162,7 +162,7 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 					TTY: true,
 				},
 			},
-			Tolerations: []apiv1.Toleration{
+			Tolerations: common.HelperTolerations([]apiv1.Toleration{
 				{
 					Key:               "node.kubernetes.io/not-ready",
 					Operator:          apiv1.TolerationOperator("Exists"),
@@ -175,7 +175,7 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 					Effect:            apiv1.TaintEffect("NoExecute"),
 					TolerationSeconds: ptrint64(int64(experimentsDetails.ChaosDuration) + 60),
 				},
-			},
+			}),
 		},
 	}
 

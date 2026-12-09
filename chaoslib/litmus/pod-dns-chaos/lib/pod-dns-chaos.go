@@ -176,7 +176,8 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 			ImagePullSecrets:              chaosDetails.ImagePullSecrets,
 			ServiceAccountName:            experimentsDetails.ChaosServiceAccount,
 			RestartPolicy:                 apiv1.RestartPolicyNever,
-			NodeName:                      nodeName,
+			Affinity:                      common.HelperNodeAffinity(nodeName),
+			Tolerations:                   common.HelperTolerations(nil),
 			Volumes: []apiv1.Volume{
 				{
 					Name: "cri-socket",
