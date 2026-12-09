@@ -189,10 +189,10 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 			HostPID:                       true,
 			TerminationGracePeriodSeconds: &terminationGracePeriodSeconds,
 			ImagePullSecrets:              chaosDetails.ImagePullSecrets,
-			Tolerations:                   chaosDetails.Tolerations,
+			Tolerations:                   common.HelperTolerations(chaosDetails.Tolerations),
 			ServiceAccountName:            experimentsDetails.ChaosServiceAccount,
 			RestartPolicy:                 apiv1.RestartPolicyNever,
-			NodeName:                      nodeName,
+			Affinity:                      common.HelperNodeAffinity(nodeName),
 			Volumes: []apiv1.Volume{
 				{
 					Name: "cri-socket",

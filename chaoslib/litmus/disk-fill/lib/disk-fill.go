@@ -184,7 +184,8 @@ func createHelperPod(ctx context.Context, experimentsDetails *experimentTypes.Ex
 			HostPID:                       true,
 			RestartPolicy:                 apiv1.RestartPolicyNever,
 			ImagePullSecrets:              chaosDetails.ImagePullSecrets,
-			NodeName:                      appNodeName,
+			Affinity:                      common.HelperNodeAffinity(appNodeName),
+			Tolerations:                   common.HelperTolerations(nil),
 			ServiceAccountName:            experimentsDetails.ChaosServiceAccount,
 			TerminationGracePeriodSeconds: &terminationGracePeriodSeconds,
 
