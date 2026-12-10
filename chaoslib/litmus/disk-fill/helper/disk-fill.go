@@ -104,6 +104,9 @@ func diskFill(experimentsDetails *experimentTypes.ExperimentDetails, clients cli
 			return err
 		}
 
+		// the file to fill, inside the target container's root file system
+		td.FillPath = fillPath(td.TargetPID, hostDirExists)
+
 		td.SizeToFill, err = getDiskSizeToFill(td, experimentsDetails, clients)
 		if err != nil {
 			return stacktrace.Propagate(err, "could not get disk size to fill")
@@ -136,9 +139,14 @@ func diskFill(experimentsDetails *experimentTypes.ExperimentDetails, clients cli
 	default:
 	}
 
-	for _, t := range targets {
+	for i, t := range targets {
 		if t.SizeToFill > 0 {
 			if err := fillDisk(t, experimentsDetails.DataBlockSize); err != nil {
+				// dd may have written part of the file before it failed, and the
+				// targets before this one are already filled: clean them all up
+				if errList := revertTargets(targets[:i+1], clients); len(errList) != 0 {
+					return cerrors.PreserveError{ErrString: fmt.Sprintf("[%s,%s]", stacktrace.RootCause(err).Error(), strings.Join(errList, ","))}
+				}
 				return stacktrace.Propagate(err, "could not fill ephemeral storage")
 			}
 			log.Infof("successfully injected chaos on target: {name: %s, namespace: %v, container: %v}", t.Name, t.Namespace, t.TargetContainer)
@@ -184,7 +192,7 @@ func fillDisk(t targetDetails, bs int) error {
 
 	// Creating files to fill the required ephemeral storage size of block size of 4K
 	log.Infof("[Fill]: Filling ephemeral storage, size: %vKB", t.SizeToFill)
-	dd := fmt.Sprintf("sudo dd if=/dev/urandom of=/proc/%v/root/home/diskfill bs=%vK count=%v", t.TargetPID, bs, strconv.Itoa(t.SizeToFill/bs))
+	dd := fmt.Sprintf("sudo dd if=/dev/urandom of=%v bs=%vK count=%v", t.FillPath, bs, strconv.Itoa(t.SizeToFill/bs))
 	log.Infof("dd: {%v}", dd)
 	cmd := exec.Command("/bin/bash", "-c", dd)
 	out, err := cmd.CombinedOutput()
@@ -193,6 +201,36 @@ func fillDisk(t targetDetails, bs int) error {
 		return cerrors.Error{ErrorCode: cerrors.ErrorTypeChaosInject, Source: t.Source, Target: fmt.Sprintf("{podName: %s, namespace: %s, container: %s}", t.Name, t.Namespace, t.TargetContainer), Reason: string(out)}
 	}
 	return nil
+}
+
+// fillPath returns the file to fill inside the root file system of the
+// container whose process is pid: /home/diskfill when the container has a
+// /home directory, as before, otherwise /diskfill, since images built from
+// scratch or distroless ones have no /home
+func fillPath(pid int, dirExists func(string) bool) string {
+	root := fmt.Sprintf("/proc/%v/root", pid)
+	if dirExists(root + "/home") {
+		return root + "/home/diskfill"
+	}
+	return root + "/diskfill"
+}
+
+// hostDirExists reports whether path is a directory; it runs with sudo,
+// like the fill, since the target container's root is reached through /proc
+func hostDirExists(path string) bool {
+	return exec.Command("sudo", "test", "-d", path).Run() == nil
+}
+
+// revertTargets reverts the fill of every given target, returning the
+// errors of those that could not be reverted
+func revertTargets(targets []targetDetails, clients clients.ClientSets) []string {
+	var errList []string
+	for _, t := range targets {
+		if err := revertDiskFill(t, clients); err != nil {
+			errList = append(errList, err.Error())
+		}
+	}
+	return errList
 }
 
 // getEphemeralStorageAttributes derive the ephemeral storage attributes from the target pod
@@ -265,7 +303,7 @@ func revertDiskFill(t targetDetails, clients clients.ClientSets) error {
 		}
 	} else {
 		// deleting the files after chaos execution
-		rm := fmt.Sprintf("sudo rm -rf /proc/%v/root/home/diskfill", t.TargetPID)
+		rm := fmt.Sprintf("sudo rm -rf %v", t.FillPath)
 		cmd := exec.Command("/bin/bash", "-c", rm)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -333,7 +371,7 @@ func getDiskSizeToFill(t targetDetails, experimentsDetails *experimentTypes.Expe
 		return 0, stacktrace.Propagate(err, "could not get ephemeral storage attributes")
 	}
 
-	if ephemeralStorageLimit == 0 && experimentsDetails.EphemeralStorageMebibytes == "0" {
+	if ephemeralStorageLimit == 0 && !sizeGiven(experimentsDetails.EphemeralStorageMebibytes) {
 		return 0, cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: t.Source, Target: fmt.Sprintf("{podName: %s, namespace: %s}", t.Name, t.Namespace), Reason: "either provide ephemeral storage limit inside target container or define EPHEMERAL_STORAGE_MEBIBYTES ENV"}
 	}
 
@@ -341,6 +379,13 @@ func getDiskSizeToFill(t targetDetails, experimentsDetails *experimentTypes.Expe
 	sizeTobeFilled := getSizeToBeFilled(experimentsDetails, usedEphemeralStorageSize, int(ephemeralStorageLimit))
 
 	return sizeTobeFilled, nil
+}
+
+// sizeGiven reports whether EPHEMERAL_STORAGE_MEBIBYTES gives a size to fill;
+// an empty value, the default, is not one, as 0 is not
+func sizeGiven(ephemeralStorageMebibytes string) bool {
+	mebibytes, err := strconv.Atoi(strings.TrimSpace(ephemeralStorageMebibytes))
+	return err == nil && mebibytes > 0
 }
 
 func getUsedEphemeralStorage(t targetDetails) (int, error) {
@@ -370,5 +415,6 @@ type targetDetails struct {
 	ContainerId     string
 	SizeToFill      int
 	TargetPID       int
+	FillPath        string
 	Source          string
 }
