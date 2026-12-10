@@ -1,7 +1,9 @@
 package helper
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -207,10 +209,10 @@ func getEphemeralStorageAttributes(t targetDetails, clients clients.ClientSets) 
 	containers := pod.Spec.Containers
 
 	// Extracting ephemeral storage limit & requested value from the target container
-	// It will be in the form of Kb
+	// It will be in KiB, the unit of the used size and of dd's blocks
 	for _, container := range containers {
 		if container.Name == t.TargetContainer {
-			ephemeralStorageLimit = container.Resources.Limits.StorageEphemeral().ToDec().ScaledValue(resource.Kilo)
+			ephemeralStorageLimit = limitKiB(container.Resources.Limits.StorageEphemeral())
 			break
 		}
 	}
@@ -218,17 +220,46 @@ func getEphemeralStorageAttributes(t targetDetails, clients clients.ClientSets) 
 	return ephemeralStorageLimit, nil
 }
 
-// filterUsedEphemeralStorage filter out the used ephemeral storage from the given string
-func filterUsedEphemeralStorage(ephemeralStorageDetails string) (int, error) {
+// limitKiB returns an ephemeral-storage limit in KiB, rounded down
+func limitKiB(limit *resource.Quantity) int64 {
+	return limit.Value() / 1024
+}
 
-	// Filtering out the ephemeral storage size from the output of du command
-	// It contains details of all subdirectories of target container
-	ephemeralStorageAll := strings.Split(ephemeralStorageDetails, "\n")
-	// It will return the details of main directory
-	ephemeralStorageAllDiskFill := strings.Split(ephemeralStorageAll[len(ephemeralStorageAll)-2], "\t")[0]
-	// type casting string to integer
-	ephemeralStorageSize, err := strconv.Atoi(ephemeralStorageAllDiskFill)
-	return ephemeralStorageSize, err
+// crictlStats is the part of `crictl stats -o json` that holds the size of
+// a container's writable layer; protobuf's JSON gives the uint64 as a string
+type crictlStats struct {
+	Stats []struct {
+		WritableLayer *struct {
+			UsedBytes *struct {
+				Value json.Number `json:"value"`
+			} `json:"usedBytes"`
+		} `json:"writableLayer"`
+	} `json:"stats"`
+}
+
+// writableLayerBytesFromCrictl reads the writable layer's size in bytes
+// from the output of `crictl stats -o json <container-id>`
+func writableLayerBytesFromCrictl(out []byte) (int64, error) {
+	var resp crictlStats
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	decoder.UseNumber()
+	if err := decoder.Decode(&resp); err != nil {
+		return 0, fmt.Errorf("failed to parse crictl stats: %v", err)
+	}
+	if len(resp.Stats) == 0 || resp.Stats[0].WritableLayer == nil || resp.Stats[0].WritableLayer.UsedBytes == nil {
+		return 0, fmt.Errorf("crictl stats reports no writable layer size")
+	}
+	return resp.Stats[0].WritableLayer.UsedBytes.Value.Int64()
+}
+
+// writableLayerBytesFromDocker reads the writable layer's size in bytes
+// from the output of `docker inspect --size --format '{{.SizeRw}}'`
+func writableLayerBytesFromDocker(out []byte) (int64, error) {
+	size, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse docker's SizeRw: %v", err)
+	}
+	return size, nil
 }
 
 // getSizeToBeFilled generate the ephemeral storage size need to be filled
@@ -322,7 +353,7 @@ func abortWatcher(targets []targetDetails, experimentsDetails *experimentTypes.E
 
 func getDiskSizeToFill(t targetDetails, experimentsDetails *experimentTypes.ExperimentDetails, clients clients.ClientSets) (int, error) {
 
-	usedEphemeralStorageSize, err := getUsedEphemeralStorage(t)
+	usedEphemeralStorageSize, err := getUsedEphemeralStorage(t, experimentsDetails.ContainerRuntime, experimentsDetails.SocketPath)
 	if err != nil {
 		return 0, stacktrace.Propagate(err, "could not get used ephemeral storage")
 	}
@@ -343,22 +374,39 @@ func getDiskSizeToFill(t targetDetails, experimentsDetails *experimentTypes.Expe
 	return sizeTobeFilled, nil
 }
 
-func getUsedEphemeralStorage(t targetDetails) (int, error) {
-	// derive the used ephemeral storage size from the target container
-	du := fmt.Sprintf("sudo du /proc/%v/root", t.TargetPID)
-	cmd := exec.Command("/bin/bash", "-c", du)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		log.Error(err.Error())
-		return 0, cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: t.Source, Target: fmt.Sprintf("{podName: %s, namespace: %s, container: %s}", t.Name, t.Namespace, t.TargetContainer), Reason: fmt.Sprintf("failed to get used ephemeral storage size: %s", string(out))}
-	}
-	ephemeralStorageDetails := string(out)
+// getUsedEphemeralStorage returns, in KiB, what the target container has
+// written to its writable layer, as its container runtime reports it. That
+// is the container's own share of its ephemeral-storage limit; the image's
+// layers and the volumes mounted in the container are not part of it.
+func getUsedEphemeralStorage(t targetDetails, runtime, socketPath string) (int, error) {
+	target := fmt.Sprintf("{podName: %s, namespace: %s, container: %s}", t.Name, t.Namespace, t.TargetContainer)
+	socket := fmt.Sprintf("unix://%s", socketPath)
 
-	// filtering out the used ephemeral storage from the output of du command
-	usedEphemeralStorageSize, err := filterUsedEphemeralStorage(ephemeralStorageDetails)
-	if err != nil {
-		return 0, cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: t.Source, Target: fmt.Sprintf("{podName: %s, namespace: %s, container: %s}", t.Name, t.Namespace, t.TargetContainer), Reason: fmt.Sprintf("failed to get used ephemeral storage size: %s", err.Error())}
+	var cmd *exec.Cmd
+	var parse func([]byte) (int64, error)
+	switch runtime {
+	case "docker":
+		cmd = exec.Command("sudo", "docker", "--host", socket, "inspect", "--size", "--format", "{{.SizeRw}}", t.ContainerId)
+		parse = writableLayerBytesFromDocker
+	case "containerd", "crio":
+		cmd = exec.Command("sudo", "crictl", "-i", socket, "-r", socket, "stats", "--output", "json", t.ContainerId)
+		parse = writableLayerBytesFromCrictl
+	default:
+		return 0, cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: t.Source, Target: target, Reason: fmt.Sprintf("unsupported container runtime: %s", runtime)}
 	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		log.Error(err.Error())
+		return 0, cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: t.Source, Target: target, Reason: fmt.Sprintf("failed to get used ephemeral storage size: %s", stderr.String())}
+	}
+	usedBytes, err := parse(stdout.Bytes())
+	if err != nil {
+		return 0, cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: t.Source, Target: target, Reason: fmt.Sprintf("failed to get used ephemeral storage size: %s", err.Error())}
+	}
+	usedEphemeralStorageSize := int(usedBytes / 1024)
 	log.Infof("used ephemeral storage space: %vKB", strconv.Itoa(usedEphemeralStorageSize))
 	return usedEphemeralStorageSize, nil
 }
