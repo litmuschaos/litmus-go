@@ -4,10 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/litmuschaos/litmus-go/pkg/cerrors"
-	"github.com/litmuschaos/litmus-go/pkg/telemetry"
-	"github.com/palantir/stacktrace"
-	"go.opentelemetry.io/otel"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,6 +11,11 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/litmuschaos/litmus-go/pkg/cerrors"
+	"github.com/litmuschaos/litmus-go/pkg/telemetry"
+	"github.com/palantir/stacktrace"
+	"go.opentelemetry.io/otel"
 
 	clients "github.com/litmuschaos/litmus-go/pkg/clients"
 	"github.com/litmuschaos/litmus-go/pkg/events"
@@ -34,6 +35,7 @@ var (
 const (
 	// ProcessAlreadyKilled contains error code when process is already killed
 	ProcessAlreadyKilled = "no such process"
+	maxInterceptorOutput = 8192
 )
 
 // Helper injects the dns chaos
@@ -122,14 +124,15 @@ func preparePodDNSChaos(experimentsDetails *experimentTypes.ExperimentDetails, c
 
 	done := make(chan error, 1)
 
-	for index, t := range targets {
-		targets[index].Cmd, err = injectChaos(experimentsDetails, t)
+	for index := range targets {
+		t := &targets[index]
+		err = injectChaos(experimentsDetails, t)
 		if err != nil {
 			return stacktrace.Propagate(err, "could not inject chaos")
 		}
-		log.Infof("successfully injected chaos on target: {name: %s, namespace: %v, container: %v}", t.Name, t.Namespace, t.TargetContainer)
+		log.Infof("dns interceptor process started for target: {name: %s, namespace: %s, container: %s}", t.Name, t.Namespace, t.TargetContainer)
 		if err = result.AnnotateChaosResult(resultDetails.Name, chaosDetails.ChaosNamespace, "injected", "pod", t.Name); err != nil {
-			if revertErr := terminateProcess(t); revertErr != nil {
+			if revertErr := terminateProcess(*t); revertErr != nil {
 				return cerrors.PreserveError{ErrString: fmt.Sprintf("[%s,%s]", stacktrace.RootCause(err).Error(), stacktrace.RootCause(revertErr).Error())}
 			}
 			return stacktrace.Propagate(err, "could not annotate chaosresult")
@@ -146,17 +149,11 @@ func preparePodDNSChaos(experimentsDetails *experimentTypes.ExperimentDetails, c
 	log.Info("[Wait]: Waiting for chaos completion")
 	// channel to check the completion of the stress process
 	go func() {
-		var errList []string
-		for _, t := range targets {
-			if err := t.Cmd.Wait(); err != nil {
-				errList = append(errList, err.Error())
-			}
+		waitErr := waitForInterceptors(targets)
+		if waitErr != nil {
+			log.Errorf("%v", waitErr)
 		}
-		if len(errList) != 0 {
-			log.Errorf("err: %v", strings.Join(errList, ", "))
-			done <- fmt.Errorf("err: %v", strings.Join(errList, ", "))
-		}
-		done <- nil
+		done <- waitErr
 	}()
 
 	// check the timeout for the command
@@ -208,20 +205,67 @@ func preparePodDNSChaos(experimentsDetails *experimentTypes.ExperimentDetails, c
 	return nil
 }
 
-func injectChaos(experimentsDetails *experimentTypes.ExperimentDetails, t targetDetails) (*exec.Cmd, error) {
+func injectChaos(experimentsDetails *experimentTypes.ExperimentDetails, t *targetDetails) error {
 
 	// prepare dns interceptor
-	var out bytes.Buffer
 	commandTemplate := fmt.Sprintf("sudo TARGET_PID=%d CHAOS_TYPE=%s SPOOF_MAP='%s' TARGET_HOSTNAMES='%s' CHAOS_DURATION=%d MATCH_SCHEME=%s nsutil -p -n -t %d -- dns_interceptor", t.Pid, experimentsDetails.ChaosType, experimentsDetails.SpoofMap, experimentsDetails.TargetHostNames, experimentsDetails.ChaosDuration, experimentsDetails.MatchScheme, t.Pid)
 	cmd := exec.Command("/bin/bash", "-c", commandTemplate)
 	log.Info(cmd.String())
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	return startInterceptor(cmd, t, experimentsDetails.ChaosPodName)
+}
 
-	if err = cmd.Start(); err != nil {
-		return nil, cerrors.Error{ErrorCode: cerrors.ErrorTypeChaosInject, Source: experimentsDetails.ChaosPodName, Target: fmt.Sprintf("{podName: %s, namespace: %s}", t.Name, t.Namespace), Reason: fmt.Sprintf("faild to inject chaos: %s", out.String())}
+func startInterceptor(cmd *exec.Cmd, target *targetDetails, source string) error {
+	target.Output = &interceptorOutput{}
+	cmd.Stdout = target.Output
+	cmd.Stderr = target.Output
+	if err := cmd.Start(); err != nil {
+		return cerrors.Error{ErrorCode: cerrors.ErrorTypeChaosInject, Source: source, Target: fmt.Sprintf("{podName: %s, namespace: %s}", target.Name, target.Namespace), Reason: fmt.Sprintf("failed to start dns interceptor: %v", err)}
 	}
-	return cmd, nil
+	target.Cmd = cmd
+	return nil
+}
+
+func waitForInterceptors(targets []targetDetails) error {
+	var errors []string
+	for _, target := range targets {
+		if err := target.Cmd.Wait(); err != nil {
+			message := fmt.Sprintf("dns interceptor failed for target {name: %s, namespace: %s, container: %s}: %v", target.Name, target.Namespace, target.TargetContainer, err)
+			if output := strings.TrimSpace(target.Output.String()); output != "" {
+				message += ": " + output
+			}
+			errors = append(errors, message)
+		}
+	}
+	if len(errors) != 0 {
+		return fmt.Errorf("%s", strings.Join(errors, "; "))
+	}
+	return nil
+}
+
+type interceptorOutput struct {
+	data      []byte
+	truncated bool
+}
+
+func (output *interceptorOutput) Write(data []byte) (int, error) {
+	length := len(data)
+	if len(output.data)+length > maxInterceptorOutput {
+		output.truncated = true
+		if length >= maxInterceptorOutput {
+			output.data = append(output.data[:0], data[length-maxInterceptorOutput:]...)
+			return length, nil
+		}
+		output.data = append(output.data[:0], output.data[len(output.data)+length-maxInterceptorOutput:]...)
+	}
+	output.data = append(output.data, data...)
+	return length, nil
+}
+
+func (output *interceptorOutput) String() string {
+	if output.truncated {
+		return "[earlier output truncated] " + string(output.data)
+	}
+	return string(output.data)
 }
 
 func terminateProcess(t targetDetails) error {
@@ -236,10 +280,8 @@ func terminateProcess(t targetDetails) error {
 			return nil
 		}
 		return cerrors.Error{ErrorCode: cerrors.ErrorTypeChaosRevert, Source: t.Source, Target: fmt.Sprintf("{podName: %s, namespace: %s}", t.Name, t.Namespace), Reason: fmt.Sprintf("failed to revert chaos %s", out.String())}
-	} else {
-		log.Errorf("dns interceptor process stopped")
-		log.Infof("successfully injected chaos on target: {name: %s, namespace: %v, container: %v}", t.Name, t.Namespace, t.TargetContainer)
 	}
+	log.Infof("dns interceptor process stopped for target: {name: %s, namespace: %s, container: %s}", t.Name, t.Namespace, t.TargetContainer)
 	return nil
 }
 
@@ -294,5 +336,6 @@ type targetDetails struct {
 	Pid             int
 	CommandPid      int
 	Cmd             *exec.Cmd
+	Output          *interceptorOutput
 	Source          string
 }

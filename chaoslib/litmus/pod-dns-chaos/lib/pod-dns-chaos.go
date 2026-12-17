@@ -2,6 +2,7 @@ package lib
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -28,6 +29,11 @@ import (
 func PrepareAndInjectChaos(ctx context.Context, experimentsDetails *experimentTypes.ExperimentDetails, clients clients.ClientSets, resultDetails *types.ResultDetails, eventsDetails *types.EventDetails, chaosDetails *types.ChaosDetails) error {
 	ctx, span := otel.Tracer(telemetry.TracerName).Start(ctx, "PreparePodDNSFault")
 	defer span.End()
+	if experimentsDetails.ChaosType == "error" {
+		if err := validateTargetHostNames(experimentsDetails.TargetHostNames); err != nil {
+			return err
+		}
+	}
 	// Get the target pod details for the chaos execution
 	// if the target pod is not defined it will derive the random target pod list using pod affected percentage
 	if experimentsDetails.TargetPods == "" && chaosDetails.AppDetail == nil {
@@ -78,6 +84,23 @@ func PrepareAndInjectChaos(ctx context.Context, experimentsDetails *experimentTy
 		return cerrors.Error{ErrorCode: cerrors.ErrorTypeGeneric, Reason: fmt.Sprintf("'%s' sequence is not supported", experimentsDetails.Sequence)}
 	}
 
+	return nil
+}
+
+func validateTargetHostNames(value string) error {
+	if value == "" {
+		return nil
+	}
+	invalid := cerrors.Error{ErrorCode: cerrors.ErrorTypeGeneric, Reason: `TARGET_HOSTNAMES must be a JSON array of strings, for example ["example.com"]`}
+	var hostnames []*string
+	if err := json.Unmarshal([]byte(value), &hostnames); err != nil || hostnames == nil {
+		return invalid
+	}
+	for _, hostname := range hostnames {
+		if hostname == nil {
+			return invalid
+		}
+	}
 	return nil
 }
 
